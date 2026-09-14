@@ -746,7 +746,7 @@ static int tune_shot(int fd, void **bufs, const char *path, int skip) {
             seen++;
             if (seen > skip) {
                 unsigned int used = bf.bytesused;
-                FILE *o = fopen(path, "wb");
+                FILE *o = path ? fopen(path, "wb") : NULL;
                 if (o) { fwrite(bufs[bf.index], 1, used, o); fclose(o); }
                 ioctl(fd, VIDIOC_QBUF, &bf);
                 return (int)used;
@@ -865,6 +865,139 @@ static void cmd_tune(const char *dev, const char *dir) {
     close(fd);
 }
 
+/**
+ * Съёмка фото и видео с подобранными настройками за одно открытие.
+ *
+ * Взвод потока живёт до первого закрытия устройства, поэтому снимать фото
+ * и видео двумя вызовами нельзя — второй упрётся в EIO и потребует
+ * перетыка очков. Здесь и то и другое берётся из одной сессии.
+ *
+ * Значения регуляторов взяты из прогона --tune 2026-09-14:
+ *   фокус 400   — кривая резкости выходит на полку с 350, ниже заметно мягче;
+ *   резкость 75 — на 100 появляются ореолы на контрастных границах, а поток
+ *                 разбухает почти вдвое ради этих же артефактов;
+ *   антифликер 50 Гц — регулятор стоял в значении 3 при максимуме 2, то есть
+ *                 не был настроен вовсе.
+ * Ручная выдержка недоступна: камера отклоняет и переход в ручной режим,
+ * и запись Exposure Time, поэтому против мерцания ламп остаётся только
+ * антифликер.
+ */
+static void cmd_best(const char *dev, const char *photo, const char *clip, int seconds) {
+    int fd = open(dev, O_RDWR | O_NONBLOCK);
+    if (fd < 0) { printf("не открыть %s: %s\n", dev, strerror(errno)); return; }
+
+    struct v4l2_format f;
+    memset(&f, 0, sizeof f);
+    f.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    f.fmt.pix.width = 1920; f.fmt.pix.height = 1080;
+    f.fmt.pix.pixelformat = V4L2_PIX_FMT_MJPEG;
+    f.fmt.pix.field = V4L2_FIELD_NONE;
+    if (ioctl(fd, VIDIOC_S_FMT, &f) != 0) {
+        printf("S_FMT: %s\n  (поток не взведён — перетыкните очки)\n", strerror(errno));
+        close(fd); return;
+    }
+    char b[5];
+    printf("режим: %ux%u %s\n", f.fmt.pix.width, f.fmt.pix.height,
+           fourcc(f.fmt.pix.pixelformat, b));
+
+    printf("настройки: антифликер 50 Гц %s, фокус 400 %s, резкость 75 %s\n",
+           set_ctrl(fd, CID_POWER_LINE, 1) ? "НЕ ПРИНЯТ" : "ок",
+           set_ctrl(fd, CID_FOCUS_ABS, 400) ? "НЕ ПРИНЯТ" : "ок",
+           set_ctrl(fd, CID_SHARPNESS, 75) ? "НЕ ПРИНЯТ" : "ок");
+
+    struct v4l2_requestbuffers rb;
+    memset(&rb, 0, sizeof rb);
+    rb.count = 6; rb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; rb.memory = V4L2_MEMORY_MMAP;
+    if (ioctl(fd, VIDIOC_REQBUFS, &rb) != 0) { printf("REQBUFS: %s\n", strerror(errno)); close(fd); return; }
+    void *bufs[8]; unsigned int lens[8];
+    for (unsigned i = 0; i < rb.count && i < 8; i++) {
+        struct v4l2_buffer bf;
+        memset(&bf, 0, sizeof bf);
+        bf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; bf.memory = V4L2_MEMORY_MMAP; bf.index = i;
+        if (ioctl(fd, VIDIOC_QUERYBUF, &bf) != 0) { close(fd); return; }
+        bufs[i] = mmap(NULL, bf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, bf.m.offset);
+        lens[i] = bf.length;
+        if (bufs[i] == MAP_FAILED) { close(fd); return; }
+        ioctl(fd, VIDIOC_QBUF, &bf);
+    }
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(fd, VIDIOC_STREAMON, &type) != 0) { printf("STREAMON: %s\n", strerror(errno)); close(fd); return; }
+
+    // Автоэкспозиция после старта потока едет примерно 10 кадров: яркость
+    // поднимается со 110 до 120 за 0.2 с. Эти кадры в съёмку пускать нельзя
+    // ни в фото, ни в начало ролика.
+    printf("прогрев...\n");
+    int warm = tune_shot(fd, bufs, NULL, 25);
+    if (warm < 0) { printf("кадров нет\n"); goto out; }
+
+    // Фото: берём самый тяжёлый кадр из серии. При одинаковых настройках
+    // вес растёт вместе с детализацией, а разброс между соседними кадрами
+    // даёт смазанным меньший размер.
+    {
+        unsigned int best = 0; int taken = 0;
+        for (int n = 0; n < 40; n++) {
+            struct v4l2_buffer bf;
+            memset(&bf, 0, sizeof bf);
+            bf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; bf.memory = V4L2_MEMORY_MMAP;
+            int ok = -1;
+            for (int a = 0; a < 60; a++) {
+                if (ioctl(fd, VIDIOC_DQBUF, &bf) == 0) { ok = 0; break; }
+                if (errno != EAGAIN) break;
+                usleep(20000);
+            }
+            if (ok != 0) break;
+            if (bf.bytesused > 2000) {
+                taken++;
+                if (bf.bytesused > best) {
+                    best = bf.bytesused;
+                    FILE *o = fopen(photo, "wb");
+                    if (o) { fwrite(bufs[bf.index], 1, best, o); fclose(o); }
+                }
+            }
+            ioctl(fd, VIDIOC_QBUF, &bf);
+        }
+        printf("фото: %s, лучший из %d кадров, %u байт\n", photo, taken, best);
+    }
+
+    // Видео: тот же поток, без закрытия устройства.
+    {
+        FILE *o = fopen(clip, "wb");
+        if (!o) { printf("не создать %s: %s\n", clip, strerror(errno)); goto out; }
+        time_t t0 = time(NULL);
+        unsigned long total = 0; int frames = 0, empty = 0, stalls = 0;
+        while (time(NULL) - t0 < seconds) {
+            struct v4l2_buffer bf;
+            memset(&bf, 0, sizeof bf);
+            bf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; bf.memory = V4L2_MEMORY_MMAP;
+            int ok = -1;
+            for (int a = 0; a < 60; a++) {
+                if (ioctl(fd, VIDIOC_DQBUF, &bf) == 0) { ok = 0; break; }
+                if (errno != EAGAIN) break;
+                usleep(20000);
+            }
+            if (ok != 0) { if (++stalls >= 3) break; continue; }
+            stalls = 0;
+            if (bf.bytesused > 2000) {
+                fwrite(bufs[bf.index], 1, bf.bytesused, o);
+                total += bf.bytesused; frames++;
+            } else empty++;
+            ioctl(fd, VIDIOC_QBUF, &bf);
+        }
+        fclose(o);
+        int secs = (int)(time(NULL) - t0);
+        if (secs < 1) secs = 1;
+        printf("видео: %s, %d кадров, %lu байт (%.1f МБ), %.1f кадр/с, %.1f Мбит/с\n",
+               clip, frames, total, total / 1048576.0, (double)frames / secs,
+               total * 8.0 / secs / 1e6);
+        if (empty) printf("пустых пропущено: %d\n", empty);
+    }
+
+out:
+    ioctl(fd, VIDIOC_STREAMOFF, &type);
+    for (unsigned i = 0; i < rb.count && i < 8; i++) munmap(bufs[i], lens[i]);
+    close(fd);
+}
+
 /** Ждём появления узла, опрашивая его существование. */
 static int wait_node(const char *path, int max_ms) {
     for (int t = 0; t < max_ms; t += 50) {
@@ -922,7 +1055,8 @@ int main(int argc, char **argv) {
                "  xrprobe --cmd <hidraw> <код 0x..> [hex-данные]\n"
                "  xrprobe --record <устройство> <файл> <секунд> [HEVC|MJPG] [ШxВ]\n"
                "  xrprobe --shoot <hidraw> <видеоустройство> <файл> <секунд> [HEVC|MJPG]\n"
-               "  xrprobe --tune <устройство> <каталог>\n");
+               "  xrprobe --tune <устройство> <каталог>\n"
+               "  xrprobe --best <устройство> <фото.jpg> <видео.mjpg> <секунд>\n");
         return 1;
     }
     if (!strcmp(argv[1], "--info")) cmd_info();
@@ -961,6 +1095,7 @@ int main(int argc, char **argv) {
         cmd_record(argv[2], argv[3], atoi(argv[4]), fmt, w, h);
     }
     else if (!strcmp(argv[1], "--tune") && argc > 3) cmd_tune(argv[2], argv[3]);
+    else if (!strcmp(argv[1], "--best") && argc > 5) cmd_best(argv[2], argv[3], argv[4], atoi(argv[5]));
     else if (!strcmp(argv[1], "--cmd") && argc > 3)
         cmd_cmd(argv[2], (unsigned int)strtoul(argv[3], NULL, 0), argc > 4 ? argv[4] : NULL);
     else { printf("неизвестная команда\n"); return 1; }
