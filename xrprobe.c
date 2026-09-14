@@ -1140,6 +1140,7 @@ static void cmd_usbcfg(const char *lib) {
             memset(buf, 0xAA, sizeof buf);
             memset(ctx, 0, sizeof ctx);
             int rc;
+            fflush(stdout);
             if (n == 0) {
                 int (*g)(void *, const char *, void *) = (int (*)(void *, const char *, void *))f;
                 rc = g(buf, NULL, ctx);
@@ -1153,13 +1154,14 @@ static void cmd_usbcfg(const char *lib) {
             int last = -1;
             for (int i = (int)sizeof buf - 1; i >= 0; i--)
                 if (buf[i] != 0xAA) { last = i; break; }
-            if (last < 0) { printf("  буфер не тронут\n"); _exit(0); }
+            if (last < 0) { printf("  буфер не тронут\n"); fflush(stdout); _exit(0); }
             printf("  изменено байт: %d\n", last + 1);
             for (int i = 0; i <= last && i < 256; i++) {
                 if (i % 16 == 0) printf("\n    %04x: ", i);
                 printf("%02x ", buf[i]);
             }
             printf("\n");
+            fflush(stdout);
             _exit(0);
         }
         int st = 0;
