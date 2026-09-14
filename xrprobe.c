@@ -1171,6 +1171,62 @@ static void cmd_usbcfg(const char *lib) {
     dlclose(h);
 }
 
+/**
+ * Проверка транспорта: работает ли libusb, встроенный в libnr_glasses_api.so.
+ *
+ * NRBSPGetUsbConfigAll упирается в "usb device num : 0" — перечисление в
+ * андроидной сборке libusb выключено, она рассчитана получать готовый
+ * дескриптор от приложения. Здесь мы зовём libusb из той же библиотеки
+ * сами: сперва обычное перечисление, а если оно пусто — открываем узел
+ * очков и отдаём дескриптор через libusb_wrap_sys_device.
+ *
+ * Смысл опыта — понять, чинится ли доступ вообще, прежде чем разбирать
+ * структуру контекста, которую ждёт вендорский колбэк.
+ */
+static void cmd_usbtest(const char *lib, const char *node) {
+    void *h = dlopen(lib, RTLD_NOW);
+    if (!h) { printf("dlopen: %s\n", dlerror()); return; }
+
+    int   (*l_init)(void **) = dlsym(h, "libusb_init");
+    long  (*l_list)(void *, void ***) = dlsym(h, "libusb_get_device_list");
+    int   (*l_wrap)(void *, int, void **) = dlsym(h, "libusb_wrap_sys_device");
+    int   (*l_desc)(void *, void *) = dlsym(h, "libusb_get_device_descriptor");
+    void *(*l_getdev)(void *) = dlsym(h, "libusb_get_device");
+
+    printf("символы: init=%p list=%p wrap=%p desc=%p getdev=%p\n",
+           (void*)l_init, (void*)l_list, (void*)l_wrap, (void*)l_desc, (void*)l_getdev);
+    if (!l_init || !l_list) { dlclose(h); return; }
+
+    void *ctx = NULL;
+    int rc = l_init(&ctx);
+    printf("libusb_init: %d, ctx=%p\n", rc, ctx);
+    if (rc != 0) { dlclose(h); return; }
+
+    void **list = NULL;
+    long n = l_list(ctx, &list);
+    printf("libusb_get_device_list: %ld устройств\n", n);
+
+    if (n <= 0 && l_wrap) {
+        int fd = open(node, O_RDWR);
+        printf("open(%s, O_RDWR): fd=%d %s\n", node, fd, fd < 0 ? strerror(errno) : "");
+        if (fd >= 0) {
+            void *dev = NULL;
+            int wr = l_wrap(ctx, fd, &dev);
+            printf("libusb_wrap_sys_device: %d, handle=%p\n", wr, dev);
+            if (wr == 0 && dev && l_getdev && l_desc) {
+                void *d = l_getdev(dev);
+                unsigned char desc[18];
+                memset(desc, 0, sizeof desc);
+                int dr = l_desc(d, desc);
+                printf("дескриптор: %d  vid=%02x%02x pid=%02x%02x\n",
+                       dr, desc[9], desc[8], desc[11], desc[10]);
+            }
+            close(fd);
+        }
+    }
+    dlclose(h);
+}
+
 /** Ждём появления узла, опрашивая его существование. */
 static int wait_node(const char *path, int max_ms) {
     for (int t = 0; t < max_ms; t += 50) {
@@ -1231,7 +1287,8 @@ int main(int argc, char **argv) {
                "  xrprobe --tune <устройство> <каталог>\n"
                "  xrprobe --best <устройство> <фото.jpg> <видео.mjpg> <секунд>\n"
                "  xrprobe --session <устройство> <каталог> <кругов> <пауза с>\n"
-               "  xrprobe --usbcfg <путь к libnr_glasses_api.so>\n");
+               "  xrprobe --usbcfg <путь к libnr_glasses_api.so>\n"
+               "  xrprobe --usbtest <библиотека> <узел /dev/bus/usb/BBB/DDD>\n");
         return 1;
     }
     if (!strcmp(argv[1], "--info")) cmd_info();
@@ -1273,6 +1330,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "--best") && argc > 5) cmd_best(argv[2], argv[3], argv[4], atoi(argv[5]));
     else if (!strcmp(argv[1], "--session") && argc > 5) cmd_session(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]));
     else if (!strcmp(argv[1], "--usbcfg") && argc > 2) cmd_usbcfg(argv[2]);
+    else if (!strcmp(argv[1], "--usbtest") && argc > 3) cmd_usbtest(argv[2], argv[3]);
     else if (!strcmp(argv[1], "--cmd") && argc > 3)
         cmd_cmd(argv[2], (unsigned int)strtoul(argv[3], NULL, 0), argc > 4 ? argv[4] : NULL);
     else { printf("неизвестная команда\n"); return 1; }
