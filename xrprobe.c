@@ -16,6 +16,7 @@
 #include <signal.h>
 #include <time.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 
 #define XREAL_VID 0x3318
 #define XREAL_PID 0x0436
@@ -713,6 +714,157 @@ static void cmd_record(const char *dev, const char *out, int seconds,
 }
 
 
+// Идентификаторы регуляторов, которые перебираем. Держим рядом, чтобы
+// не искать их по коду при правке матрицы прогона.
+#define CID_POWER_LINE   0x00980918
+#define CID_SHARPNESS    0x0098091b
+#define CID_AUTO_EXP     0x009a0901
+#define CID_EXP_ABS      0x009a0902
+#define CID_FOCUS_ABS    0x009a090a
+
+/**
+ * Снять один кадр в файл, выбросив перед ним skip содержательных кадров.
+ *
+ * Камера отвечает на смену регулятора не мгновенно — первый же кадр после
+ * записи значения ещё снят со старой настройкой. Пустые кадры в счёт не
+ * идут: они приходят и в норме, особенно сразу после старта потока.
+ */
+static int tune_shot(int fd, void **bufs, const char *path, int skip) {
+    int seen = 0;
+    for (int n = 0; n < skip + 60; n++) {
+        struct v4l2_buffer bf;
+        memset(&bf, 0, sizeof bf);
+        bf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; bf.memory = V4L2_MEMORY_MMAP;
+        int ok = -1;
+        for (int a = 0; a < 60; a++) {
+            if (ioctl(fd, VIDIOC_DQBUF, &bf) == 0) { ok = 0; break; }
+            if (errno != EAGAIN) break;
+            usleep(20000);
+        }
+        if (ok != 0) return -1;
+        if (bf.bytesused > 2000) {
+            seen++;
+            if (seen > skip) {
+                unsigned int used = bf.bytesused;
+                FILE *o = fopen(path, "wb");
+                if (o) { fwrite(bufs[bf.index], 1, used, o); fclose(o); }
+                ioctl(fd, VIDIOC_QBUF, &bf);
+                return (int)used;
+            }
+        }
+        ioctl(fd, VIDIOC_QBUF, &bf);
+    }
+    return -1;
+}
+
+/**
+ * Прогон матрицы настроек за одно открытие устройства.
+ *
+ * Взвод потока живёт до первого закрытия, а взводится только перетыком
+ * очков — значит перебирать регуляторы отдельными вызовами нельзя, каждый
+ * стоил бы перетыка. Здесь устройство открывается один раз, поток стартует
+ * один раз, и после каждой смены настройки снимается кадр.
+ *
+ * Резкость и полосы от ламп по кадрам здесь не считаются намеренно: это
+ * потребовало бы декодера JPEG на телефоне, а снятые кадры всё равно
+ * забираются на большую машину, где меру посчитать нечем не хуже.
+ */
+static void cmd_tune(const char *dev, const char *dir) {
+    int fd = open(dev, O_RDWR | O_NONBLOCK);
+    if (fd < 0) { printf("не открыть %s: %s\n", dev, strerror(errno)); return; }
+
+    struct v4l2_format f;
+    memset(&f, 0, sizeof f);
+    f.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    f.fmt.pix.width = 1920; f.fmt.pix.height = 1080;
+    f.fmt.pix.pixelformat = V4L2_PIX_FMT_MJPEG;
+    f.fmt.pix.field = V4L2_FIELD_NONE;
+    if (ioctl(fd, VIDIOC_S_FMT, &f) != 0) {
+        printf("S_FMT: %s\n  (поток не взведён — перетыкните очки)\n", strerror(errno));
+        close(fd); return;
+    }
+    char b[5];
+    printf("режим: %ux%u %s\n", f.fmt.pix.width, f.fmt.pix.height,
+           fourcc(f.fmt.pix.pixelformat, b));
+
+    struct v4l2_requestbuffers rb;
+    memset(&rb, 0, sizeof rb);
+    rb.count = 6; rb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; rb.memory = V4L2_MEMORY_MMAP;
+    if (ioctl(fd, VIDIOC_REQBUFS, &rb) != 0) { printf("REQBUFS: %s\n", strerror(errno)); close(fd); return; }
+    void *bufs[8]; unsigned int lens[8];
+    for (unsigned i = 0; i < rb.count && i < 8; i++) {
+        struct v4l2_buffer bf;
+        memset(&bf, 0, sizeof bf);
+        bf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; bf.memory = V4L2_MEMORY_MMAP; bf.index = i;
+        if (ioctl(fd, VIDIOC_QUERYBUF, &bf) != 0) { close(fd); return; }
+        bufs[i] = mmap(NULL, bf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, bf.m.offset);
+        lens[i] = bf.length;
+        if (bufs[i] == MAP_FAILED) { close(fd); return; }
+        ioctl(fd, VIDIOC_QBUF, &bf);
+    }
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(fd, VIDIOC_STREAMON, &type) != 0) { printf("STREAMON: %s\n", strerror(errno)); close(fd); return; }
+
+    mkdir(dir, 0777);
+    char path[512];
+
+    // Прогрев: экспозиция и баланс белого после старта потока ещё едут.
+    snprintf(path, sizeof path, "%s/warmup.jpg", dir);
+    tune_shot(fd, bufs, path, 40);
+
+    printf("\n=== 1. антифликер (автоэкспозиция) ===\n");
+    set_ctrl(fd, CID_AUTO_EXP, 0);
+    for (int v = 0; v <= 2; v++) {
+        const char *name = v == 0 ? "выкл" : (v == 1 ? "50 Гц" : "60 Гц");
+        int rc = set_ctrl(fd, CID_POWER_LINE, v);
+        snprintf(path, sizeof path, "%s/plf_%d.jpg", dir, v);
+        int n = tune_shot(fd, bufs, path, 15);
+        printf("  %-6s (%d): %s, кадр %d байт\n", name, v, rc ? "НЕ ПРИНЯТ" : "принят", n);
+    }
+
+    printf("\n=== 2. фокус (антифликер 50 Гц, резкость 100) ===\n");
+    set_ctrl(fd, CID_POWER_LINE, 1);
+    set_ctrl(fd, CID_SHARPNESS, 100);
+    for (int v = 200; v <= 800; v += 50) {
+        int rc = set_ctrl(fd, CID_FOCUS_ABS, v);
+        snprintf(path, sizeof path, "%s/focus_%d.jpg", dir, v);
+        int n = tune_shot(fd, bufs, path, 12);
+        printf("  фокус %3d: %s, кадр %d байт\n", v, rc ? "НЕ ПРИНЯТ" : "принят", n);
+    }
+
+    printf("\n=== 3. резкость (фокус 300) ===\n");
+    set_ctrl(fd, CID_FOCUS_ABS, 300);
+    int sharp[] = { 0, 25, 50, 75, 100 };
+    for (unsigned i = 0; i < sizeof sharp / sizeof *sharp; i++) {
+        int rc = set_ctrl(fd, CID_SHARPNESS, sharp[i]);
+        snprintf(path, sizeof path, "%s/sharp_%d.jpg", dir, sharp[i]);
+        int n = tune_shot(fd, bufs, path, 12);
+        printf("  резкость %3d: %s, кадр %d байт\n", sharp[i], rc ? "НЕ ПРИНЯТ" : "принят", n);
+    }
+
+    printf("\n=== 4. выдержка вручную (единица = 100 мкс) ===\n");
+    set_ctrl(fd, CID_SHARPNESS, 50);
+    set_ctrl(fd, CID_AUTO_EXP, 1);
+    int exp[] = { 50, 80, 100, 150, 200, 250, 300 };
+    for (unsigned i = 0; i < sizeof exp / sizeof *exp; i++) {
+        int rc = set_ctrl(fd, CID_EXP_ABS, exp[i]);
+        snprintf(path, sizeof path, "%s/exp_%d.jpg", dir, exp[i]);
+        int n = tune_shot(fd, bufs, path, 12);
+        // Кратные 10 мс при сети 50 Гц не должны давать полос: лампа
+        // мигает вдвое чаще сети, период света ровно 10 мс.
+        printf("  выдержка %3d (%4.1f мс)%s: %s, кадр %d байт\n",
+               exp[i], exp[i] / 10.0, exp[i] % 100 == 0 ? " кратна" : "       ",
+               rc ? "НЕ ПРИНЯТ" : "принят", n);
+    }
+
+    set_ctrl(fd, CID_AUTO_EXP, 0);
+    printf("\nкадры: %s\n", dir);
+
+    ioctl(fd, VIDIOC_STREAMOFF, &type);
+    for (unsigned i = 0; i < rb.count && i < 8; i++) munmap(bufs[i], lens[i]);
+    close(fd);
+}
+
 /** Ждём появления узла, опрашивая его существование. */
 static int wait_node(const char *path, int max_ms) {
     for (int t = 0; t < max_ms; t += 50) {
@@ -769,7 +921,8 @@ int main(int argc, char **argv) {
                "  xrprobe --focus <устройство>\n"
                "  xrprobe --cmd <hidraw> <код 0x..> [hex-данные]\n"
                "  xrprobe --record <устройство> <файл> <секунд> [HEVC|MJPG] [ШxВ]\n"
-               "  xrprobe --shoot <hidraw> <видеоустройство> <файл> <секунд> [HEVC|MJPG]\n");
+               "  xrprobe --shoot <hidraw> <видеоустройство> <файл> <секунд> [HEVC|MJPG]\n"
+               "  xrprobe --tune <устройство> <каталог>\n");
         return 1;
     }
     if (!strcmp(argv[1], "--info")) cmd_info();
@@ -807,6 +960,7 @@ int main(int argc, char **argv) {
         if (argc > 6) sscanf(argv[6], "%dx%d", &w, &h);
         cmd_record(argv[2], argv[3], atoi(argv[4]), fmt, w, h);
     }
+    else if (!strcmp(argv[1], "--tune") && argc > 3) cmd_tune(argv[2], argv[3]);
     else if (!strcmp(argv[1], "--cmd") && argc > 3)
         cmd_cmd(argv[2], (unsigned int)strtoul(argv[3], NULL, 0), argc > 4 ? argv[4] : NULL);
     else { printf("неизвестная команда\n"); return 1; }
