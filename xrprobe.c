@@ -670,18 +670,28 @@ static void cmd_record(const char *dev, const char *out, int seconds,
     if (!o) { printf("не создать %s: %s\n", out, strerror(errno)); close(fd); return; }
 
     time_t t0 = time(NULL);
-    unsigned long total = 0; int frames = 0, empty = 0;
+    unsigned long total = 0; int frames = 0, empty = 0, stalls = 0;
     while (time(NULL) - t0 < seconds) {
         struct v4l2_buffer bf;
         memset(&bf, 0, sizeof bf);
         bf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; bf.memory = V4L2_MEMORY_MMAP;
         int ok = -1;
-        for (int a = 0; a < 50; a++) {
+        // Ждать кадр нужно столько же, сколько ждёт capture(): первый
+        // содержательный кадр камера отдаёт позже чем через 500 мс, и с
+        // прежним таймаутом запись обрывалась на старте — 0 кадров при
+        // заведомо рабочем потоке.
+        for (int a = 0; a < 60; a++) {
             if (ioctl(fd, VIDIOC_DQBUF, &bf) == 0) { ok = 0; break; }
             if (errno != EAGAIN) break;
-            usleep(10000);
+            usleep(20000);
         }
-        if (ok != 0) break;
+        // Одиночный таймаут — не повод бросать всю запись: поток мог
+        // запнуться на кадре. Сдаёмся, только если тишина держится подряд.
+        if (ok != 0) {
+            if (++stalls >= 3) break;
+            continue;
+        }
+        stalls = 0;
         if (bf.bytesused > 2000) {
             fwrite(bufs[bf.index], 1, bf.bytesused, o);
             total += bf.bytesused; frames++;
