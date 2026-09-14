@@ -1109,6 +1109,66 @@ static void cmd_session(const char *dev, const char *dir, int rounds, int pause)
     close(fd);
 }
 
+/**
+ * Чтение настроек очков через NRBSPGetUsbConfigAll из libnr_glasses_api.so.
+ *
+ * Сигнатура восстановлена по дизассемблеру: функция зовёт
+ * GetCurrentGlass(arg2, arg3), а тот читает указатель на функцию по
+ * смещению 0x28 от своего второго аргумента и, если там ноль, сам ищет
+ * очки через libusb. Значит третий аргумент — контекст, которому
+ * достаточно быть обнулённым, второй — серийник или NULL, первый —
+ * буфер под выдачу.
+ *
+ * Вызов идёт в дочернем процессе: сигнатура всё-таки угадана, и падение
+ * не должно уносить пробник.
+ */
+static void cmd_usbcfg(const char *lib) {
+    void *h = dlopen(lib, RTLD_NOW);
+    if (!h) { printf("dlopen: %s\n", dlerror()); return; }
+
+    const char *names[] = { "NRBSPGetUsbConfigAll", "NRBSPGetUsbConfig", NULL };
+    for (int n = 0; names[n]; n++) {
+        void *f = dlsym(h, names[n]);
+        printf("\n=== %s: %s ===\n", names[n], f ? "найдена" : "НЕТ");
+        if (!f) continue;
+
+        pid_t pid = fork();
+        if (pid == 0) {
+            // Буфер с запасом: сколько функция пишет, неизвестно.
+            static unsigned char buf[8192];
+            static unsigned char ctx[512];
+            memset(buf, 0xAA, sizeof buf);
+            memset(ctx, 0, sizeof ctx);
+            int rc;
+            if (n == 0) {
+                int (*g)(void *, const char *, void *) = (int (*)(void *, const char *, void *))f;
+                rc = g(buf, NULL, ctx);
+            } else {
+                // У одиночной версии первым идёт номер настройки.
+                int (*g)(int, void *, const char *, void *) = (int (*)(int, void *, const char *, void *))f;
+                rc = g(0, buf, NULL, ctx);
+            }
+            printf("  код возврата: %d\n", rc);
+            // Показываем только то, что функция реально тронула.
+            int last = -1;
+            for (int i = (int)sizeof buf - 1; i >= 0; i--)
+                if (buf[i] != 0xAA) { last = i; break; }
+            if (last < 0) { printf("  буфер не тронут\n"); _exit(0); }
+            printf("  изменено байт: %d\n", last + 1);
+            for (int i = 0; i <= last && i < 256; i++) {
+                if (i % 16 == 0) printf("\n    %04x: ", i);
+                printf("%02x ", buf[i]);
+            }
+            printf("\n");
+            _exit(0);
+        }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        if (WIFSIGNALED(st)) printf("  упал по сигналу %d\n", WTERMSIG(st));
+    }
+    dlclose(h);
+}
+
 /** Ждём появления узла, опрашивая его существование. */
 static int wait_node(const char *path, int max_ms) {
     for (int t = 0; t < max_ms; t += 50) {
@@ -1168,7 +1228,8 @@ int main(int argc, char **argv) {
                "  xrprobe --shoot <hidraw> <видеоустройство> <файл> <секунд> [HEVC|MJPG]\n"
                "  xrprobe --tune <устройство> <каталог>\n"
                "  xrprobe --best <устройство> <фото.jpg> <видео.mjpg> <секунд>\n"
-               "  xrprobe --session <устройство> <каталог> <кругов> <пауза с>\n");
+               "  xrprobe --session <устройство> <каталог> <кругов> <пауза с>\n"
+               "  xrprobe --usbcfg <путь к libnr_glasses_api.so>\n");
         return 1;
     }
     if (!strcmp(argv[1], "--info")) cmd_info();
@@ -1209,6 +1270,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "--tune") && argc > 3) cmd_tune(argv[2], argv[3]);
     else if (!strcmp(argv[1], "--best") && argc > 5) cmd_best(argv[2], argv[3], argv[4], atoi(argv[5]));
     else if (!strcmp(argv[1], "--session") && argc > 5) cmd_session(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]));
+    else if (!strcmp(argv[1], "--usbcfg") && argc > 2) cmd_usbcfg(argv[2]);
     else if (!strcmp(argv[1], "--cmd") && argc > 3)
         cmd_cmd(argv[2], (unsigned int)strtoul(argv[3], NULL, 0), argc > 4 ? argv[4] : NULL);
     else { printf("неизвестная команда\n"); return 1; }
