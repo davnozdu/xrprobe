@@ -998,6 +998,83 @@ out:
     close(fd);
 }
 
+/**
+ * Проверка живучести взвода внутри одной открытой сессии.
+ *
+ * Взвод потока умирает при закрытии устройства, а восстанавливается только
+ * перетыком очков — для съёмки по запросу (кадр для LLM) это негодно.
+ * Отсюда замысел: держать дескриптор открытым постоянно, а поток гасить на
+ * время простоя через STREAMOFF. Вопрос, на который отвечает эта команда:
+ * переживает ли взвод цикл STREAMOFF → пауза → STREAMON.
+ *
+ * Если переживает, демону достаточно одной активации на подключение очков,
+ * и USB в простое не нагружается.
+ */
+static void cmd_session(const char *dev, const char *dir, int rounds, int pause) {
+    int fd = open(dev, O_RDWR | O_NONBLOCK);
+    if (fd < 0) { printf("не открыть %s: %s\n", dev, strerror(errno)); return; }
+
+    struct v4l2_format f;
+    memset(&f, 0, sizeof f);
+    f.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    f.fmt.pix.width = 1920; f.fmt.pix.height = 1080;
+    f.fmt.pix.pixelformat = V4L2_PIX_FMT_MJPEG;
+    f.fmt.pix.field = V4L2_FIELD_NONE;
+    if (ioctl(fd, VIDIOC_S_FMT, &f) != 0) {
+        printf("S_FMT: %s\n  (поток не взведён — перетыкните очки)\n", strerror(errno));
+        close(fd); return;
+    }
+    printf("настройки: антифликер 50 Гц %s, фокус 400 %s, резкость 75 %s\n",
+           set_ctrl(fd, CID_POWER_LINE, 1) ? "НЕ ПРИНЯТ" : "ок",
+           set_ctrl(fd, CID_FOCUS_ABS, 400) ? "НЕ ПРИНЯТ" : "ок",
+           set_ctrl(fd, CID_SHARPNESS, 75) ? "НЕ ПРИНЯТ" : "ок");
+
+    struct v4l2_requestbuffers rb;
+    memset(&rb, 0, sizeof rb);
+    rb.count = 6; rb.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; rb.memory = V4L2_MEMORY_MMAP;
+    if (ioctl(fd, VIDIOC_REQBUFS, &rb) != 0) { printf("REQBUFS: %s\n", strerror(errno)); close(fd); return; }
+    void *bufs[8]; unsigned int lens[8];
+    for (unsigned i = 0; i < rb.count && i < 8; i++) {
+        struct v4l2_buffer bf;
+        memset(&bf, 0, sizeof bf);
+        bf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; bf.memory = V4L2_MEMORY_MMAP; bf.index = i;
+        if (ioctl(fd, VIDIOC_QUERYBUF, &bf) != 0) { close(fd); return; }
+        bufs[i] = mmap(NULL, bf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, bf.m.offset);
+        lens[i] = bf.length;
+        if (bufs[i] == MAP_FAILED) { close(fd); return; }
+    }
+
+    mkdir(dir, 0777);
+    int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    char path[512];
+
+    for (int r = 1; r <= rounds; r++) {
+        // Буферы возвращаются в очередь перед каждым стартом: после
+        // STREAMOFF ядро выкидывает их из очереди целиком.
+        for (unsigned i = 0; i < rb.count && i < 8; i++) {
+            struct v4l2_buffer bf;
+            memset(&bf, 0, sizeof bf);
+            bf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; bf.memory = V4L2_MEMORY_MMAP; bf.index = i;
+            ioctl(fd, VIDIOC_QBUF, &bf);
+        }
+        if (ioctl(fd, VIDIOC_STREAMON, &type) != 0) {
+            printf("круг %d: STREAMON: %s  <-- взвод не пережил простоя\n", r, strerror(errno));
+            break;
+        }
+        snprintf(path, sizeof path, "%s/round%d.jpg", dir, r);
+        // Прогрев короткий: автоэкспозиция после первого круга уже подобрана.
+        int n = tune_shot(fd, bufs, path, r == 1 ? 25 : 8);
+        if (n < 0) printf("круг %d: STREAMON прошёл, но кадров нет\n", r);
+        else       printf("круг %d: кадр %d байт → %s\n", r, n, path);
+        if (ioctl(fd, VIDIOC_STREAMOFF, &type) != 0)
+            printf("круг %d: STREAMOFF: %s\n", r, strerror(errno));
+        if (r < rounds) { printf("  простой %d с...\n", pause); sleep(pause); }
+    }
+
+    for (unsigned i = 0; i < rb.count && i < 8; i++) munmap(bufs[i], lens[i]);
+    close(fd);
+}
+
 /** Ждём появления узла, опрашивая его существование. */
 static int wait_node(const char *path, int max_ms) {
     for (int t = 0; t < max_ms; t += 50) {
@@ -1056,7 +1133,8 @@ int main(int argc, char **argv) {
                "  xrprobe --record <устройство> <файл> <секунд> [HEVC|MJPG] [ШxВ]\n"
                "  xrprobe --shoot <hidraw> <видеоустройство> <файл> <секунд> [HEVC|MJPG]\n"
                "  xrprobe --tune <устройство> <каталог>\n"
-               "  xrprobe --best <устройство> <фото.jpg> <видео.mjpg> <секунд>\n");
+               "  xrprobe --best <устройство> <фото.jpg> <видео.mjpg> <секунд>\n"
+               "  xrprobe --session <устройство> <каталог> <кругов> <пауза с>\n");
         return 1;
     }
     if (!strcmp(argv[1], "--info")) cmd_info();
@@ -1096,6 +1174,7 @@ int main(int argc, char **argv) {
     }
     else if (!strcmp(argv[1], "--tune") && argc > 3) cmd_tune(argv[2], argv[3]);
     else if (!strcmp(argv[1], "--best") && argc > 5) cmd_best(argv[2], argv[3], argv[4], atoi(argv[5]));
+    else if (!strcmp(argv[1], "--session") && argc > 5) cmd_session(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]));
     else if (!strcmp(argv[1], "--cmd") && argc > 3)
         cmd_cmd(argv[2], (unsigned int)strtoul(argv[3], NULL, 0), argc > 4 ? argv[4] : NULL);
     else { printf("неизвестная команда\n"); return 1; }
