@@ -1066,6 +1066,40 @@ static void cmd_session(const char *dev, const char *dir, int rounds, int pause)
         int n = tune_shot(fd, bufs, path, r == 1 ? 25 : 8);
         if (n < 0) printf("круг %d: STREAMON прошёл, но кадров нет\n", r);
         else       printf("круг %d: кадр %d байт → %s\n", r, n, path);
+
+        // На последнем круге снимаем ещё и ролик: взвод всё равно умрёт
+        // при закрытии, а отдельный перетык ради видео тратить незачем.
+        if (r == rounds && n >= 0) {
+            snprintf(path, sizeof path, "%s/clip.mjpg", dir);
+            FILE *o = fopen(path, "wb");
+            if (o) {
+                time_t t0 = time(NULL);
+                unsigned long total = 0; int frames = 0, stalls = 0;
+                while (time(NULL) - t0 < 10) {
+                    struct v4l2_buffer bf;
+                    memset(&bf, 0, sizeof bf);
+                    bf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; bf.memory = V4L2_MEMORY_MMAP;
+                    int ok = -1;
+                    for (int a = 0; a < 60; a++) {
+                        if (ioctl(fd, VIDIOC_DQBUF, &bf) == 0) { ok = 0; break; }
+                        if (errno != EAGAIN) break;
+                        usleep(20000);
+                    }
+                    if (ok != 0) { if (++stalls >= 3) break; continue; }
+                    stalls = 0;
+                    if (bf.bytesused > 2000) {
+                        fwrite(bufs[bf.index], 1, bf.bytesused, o);
+                        total += bf.bytesused; frames++;
+                    }
+                    ioctl(fd, VIDIOC_QBUF, &bf);
+                }
+                fclose(o);
+                int secs = (int)(time(NULL) - t0); if (secs < 1) secs = 1;
+                printf("  ролик: %d кадров, %.1f МБ, %.1f кадр/с → %s\n",
+                       frames, total / 1048576.0, (double)frames / secs, path);
+            }
+        }
+
         if (ioctl(fd, VIDIOC_STREAMOFF, &type) != 0)
             printf("круг %d: STREAMOFF: %s\n", r, strerror(errno));
         if (r < rounds) { printf("  простой %d с...\n", pause); sleep(pause); }
