@@ -1,5 +1,7 @@
 # xrprobe
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
+
 Диагностический пробник для XREAL One Pro (VID `0x3318` / PID `0x0436`) и камеры XREAL Eye.
 
 Цель — выяснить, как активируется камера Eye, чтобы использовать очки как «умные очки»
@@ -28,3 +30,13 @@ GitHub Actions собирает статический ARM64-бинарник (A
 ## Запуск
 
     adb push xrprobe /data/local/tmp/ && adb shell su -c "chmod 755 /data/local/tmp/xrprobe && /data/local/tmp/xrprobe --info"
+
+## Поддержать проект
+
+Проект делается один, в свободное время и бесплатно. Если он сэкономил вам время —
+можно отблагодарить:
+
+- **GitHub Sponsors**: https://github.com/sponsors/davnozdu — разово или ежемесячно
+- **PayPal**: https://paypal.me/davnozdu
+
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
